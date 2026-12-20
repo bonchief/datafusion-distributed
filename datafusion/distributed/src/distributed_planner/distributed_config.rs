@@ -83,6 +83,11 @@ extensions_options! {
         /// globally per [WorkerConnection] using this budget. A single message larger than this
         /// budget will still be admitted (otherwise we would livelock), so the actual peak per
         /// connection is `worker_connection_buffer_budget_bytes + max_message_size`.
+        /// A connection whose consumers leave its budget full for a second (a partition that is
+        /// live but not read, such as a join's probe while its build side loads) spills what it
+        /// reads next to the runtime's disk manager until the budget frees, so the partitions
+        /// multiplexed with it keep receiving their data. Without a disk manager, or once its
+        /// space is used up, the connection waits for its consumers instead.
         pub worker_connection_buffer_budget_bytes: usize, default = 64 * 1024 * 1024
         /// Calculates the task count of the different stages at execution time, based on runtime
         /// information collected by sampling at the head of the stages.

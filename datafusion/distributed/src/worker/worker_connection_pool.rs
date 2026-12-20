@@ -253,8 +253,10 @@ mod tests {
             DropWhen::BeforeSetup => {}
             DropWhen::AfterSetup => fixture.wait_for_setup().await?,
             DropWhen::AfterBuffering => {
+                // The idle partition fills the budget, and the connection waits for its
+                // consumers to drain it before it spills.
                 assert!(
-                    tokio::time::timeout(Duration::from_secs(1), &mut active)
+                    tokio::time::timeout(Duration::from_millis(200), &mut active)
                         .await
                         .is_err()
                 );
@@ -269,27 +271,48 @@ mod tests {
         assert_values(&batches);
         // Keep the connection pool alive: cancellation must not depend on dropping the pool.
         assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
+        fixture.wait_for_no_spill_files().await;
         Ok(())
     }
 
     #[tokio::test]
-    async fn live_unpolled_partition_preserves_backpressure_and_data() -> Result<()> {
+    async fn live_unpolled_partition_spills_so_its_sibling_completes() -> Result<()> {
         let fixture = Fixture::new().await?;
+        // Models a join's probe, executed but not read until its build side loads, sharing a
+        // connection with the partition that build side is read from.
         let idle = fixture.stream(0)?;
-        let mut active = Box::pin(fixture.stream(1)?.try_collect::<Vec<_>>());
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), &mut active)
-                .await
-                .is_err()
-        );
-        assert!(fixture.ctx.memory_pool().reserved() >= 128);
-        let (idle, active) = tokio::time::timeout(Duration::from_secs(5), async {
-            futures::try_join!(idle.try_collect::<Vec<_>>(), active)
+        let active = tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.stream(1)?.try_collect::<Vec<_>>(),
+        )
+        .await
+        .expect("a stalled connection should spill, not hold back a partition being read")?;
+        assert_values(&active);
+        assert!(fixture.bytes_spilled() > 0);
+
+        let idle = tokio::time::timeout(Duration::from_secs(5), idle.try_collect::<Vec<_>>())
+            .await
+            .expect("the idle partition reads its spilled messages back")?;
+        assert_values(&idle);
+        assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
+        fixture.wait_for_no_spill_files().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partitions_read_as_they_arrive_do_not_spill() -> Result<()> {
+        let fixture = Fixture::new().await?;
+        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            futures::try_join!(
+                fixture.stream(0)?.try_collect::<Vec<_>>(),
+                fixture.stream(1)?.try_collect::<Vec<_>>(),
+            )
         })
         .await
-        .expect("consuming both partitions should release backpressure")?;
-        assert_values(&idle);
-        assert_values(&active);
+        .expect("both partitions read")?;
+        assert_values(&first);
+        assert_values(&second);
+        assert_eq!(fixture.bytes_spilled(), 0);
         assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
         Ok(())
     }
@@ -320,14 +343,22 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Result<Self> {
-            let batch = RecordBatch::try_from_iter([(
-                "id",
-                Arc::new(Int32Array::from_iter_values(0..1024)) as _,
-            )])?;
+            // Each partition holds 0..1024 in four batches, so a partition read back from both
+            // memory and disk shows whether its messages kept their order.
+            let batches = (0..4)
+                .map(|quarter| {
+                    RecordBatch::try_from_iter([(
+                        "id",
+                        Arc::new(Int32Array::from_iter_values(
+                            quarter * 256..(quarter + 1) * 256,
+                        )) as _,
+                    )])
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let worker = TcpWorkerHandle::spawn(
                 0,
-                batch.schema(),
-                vec![vec![batch.clone()], vec![batch]],
+                batches[0].schema(),
+                vec![batches.clone(), batches],
                 None,
             )
             .await?;
@@ -362,6 +393,25 @@ mod tests {
                 ProducerHead::None,
                 &self.ctx,
             )
+        }
+
+        fn bytes_spilled(&self) -> usize {
+            self.pool
+                .metrics
+                .clone_inner()
+                .sum_by_name("bytes_spilled")
+                .map_or(0, |value| value.as_usize())
+        }
+
+        /// Waits for the connection to delete its spill runs, once every reader has dropped them.
+        async fn wait_for_no_spill_files(&self) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.ctx.runtime_env().disk_manager.used_disk_space() > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("spill runs are deleted once read or abandoned");
         }
 
         async fn wait_for_setup(&self) -> Result<()> {

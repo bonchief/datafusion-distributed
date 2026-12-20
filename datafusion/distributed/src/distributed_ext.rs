@@ -559,7 +559,8 @@ pub trait DistributedExt: Sized {
     /// Sets the soft byte budget that each per-worker connection will buffer in memory before
     /// pausing the gRPC pull from that worker. Per-partition channels are unbounded (to avoid
     /// head-of-line blocking between sibling partitions), so backpressure is enforced globally
-    /// per worker connection using this budget.
+    /// per worker connection using this budget. A connection whose budget stays full for a
+    /// second spills what it reads next to the runtime's disk manager until the budget frees.
     fn with_distributed_worker_connection_buffer_budget_bytes(
         self,
         budget_bytes: usize,
