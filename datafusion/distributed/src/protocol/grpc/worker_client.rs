@@ -18,17 +18,18 @@ use arrow_flight::FlightData;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
 use async_trait::async_trait;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::instant::Instant;
 use datafusion::common::runtime::SpawnedTask;
-use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::TaskContext;
+use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::{AsyncSpillWriter, DiskManager, SpillFile, TaskContext};
 use datafusion::physical_expr_common::metrics::{Count, Label, MetricBuilder, MetricValue, Time};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Gauge};
 use datafusion_proto::protobuf;
 use futures::future::{Either, pending, ready};
-use futures::stream::{BoxStream, select};
+use futures::stream::{self, BoxStream, select};
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use http::{Extensions, HeaderMap};
 use pin_project::{pin_project, pinned_drop};
@@ -193,7 +194,8 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         // are unbounded to avoid head-of-line blocking: a single bounded queue could block
         // the demux task and starve all sibling partitions even though they have capacity,
         // which deadlocks queries with cross-partition dependencies.
-        // Total memory is bounded globally below via `mem_available_notify`.
+        // Total memory is bounded globally below via `mem_available_notify`; what a stalled
+        // connection reads past that bound waits on disk instead (see [STALL]).
         let mut per_partition_tx = Vec::with_capacity(target_partition_range.len());
         let mut per_partition_rx = Vec::with_capacity(target_partition_range.len());
         for _partition in target_partition_range.clone() {
@@ -216,6 +218,10 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         let mut self_clone = self.clone();
         let request_for_task = request.clone();
         let metadata_for_task = metadata.clone();
+
+        let disk_manager = Arc::clone(&ctx.runtime_env().disk_manager);
+        let bytes_spilled =
+            BytesMetricExt::bytes_counter(MetricBuilder::new(&metrics), "bytes_spilled");
 
         // This task will pull data from all the partitions in `target_partition_range`, and will
         // fan them out to the appropriate `per_partition_rx` based on the "partition" declared
@@ -248,6 +254,15 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 Err(err) => return fanout(&per_partition_tx, err),
             };
 
+            // Whether the buffer budget has been full for [STALL] without its consumers
+            // draining it: until it frees, what the connection reads goes to disk.
+            let mut stalled = false;
+            // False once a spill failed (no disk manager, or its space is used up): the
+            // connection then only waits for its consumers, as it did before spilling.
+            let mut spilling = true;
+            // Each partition's run taking its spilled messages, while the connection stalls.
+            let mut runs: Vec<Option<Arc<SpillRun>>> = vec![None; per_partition_tx.len()];
+
             loop {
                 // Backpressure gate. Per-partition channels are unbounded, so we cap
                 // total in-flight buffered bytes here by pausing the gRPC pull when
@@ -256,11 +271,34 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 // and wake this gate so they cannot strand active sibling partitions.
                 // We always allow a message through when reservation == 0 to avoid
                 // livelock if a single message is larger than the budget.
-                while memory_reservation.size() >= buffer_budget_bytes {
+                //
+                // A partition that is live but not read (a join's probe while its build
+                // loads) can hold the whole budget, and its siblings then wait behind it,
+                // even the one its consumer is waiting on. So the gate waits at most [STALL]
+                // for the consumers to drain it; after that, the connection keeps reading
+                // and spills each message to its partition's run on disk until the budget
+                // frees.
+                if memory_reservation.size() >= buffer_budget_bytes && !stalled {
+                    let drained = below(&memory_reservation, buffer_budget_bytes, &mem_available_notify_for_task);
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return,
-                        _ = mem_available_notify_for_task.notified() => {}
+                        drained = async {
+                            if spilling {
+                                tokio::time::timeout(STALL, drained).await.is_ok()
+                            } else {
+                                drained.await;
+                                true
+                            }
+                        } => stalled = !drained,
+                    }
+                }
+                if stalled && memory_reservation.size() < buffer_budget_bytes {
+                    // Messages that follow a run in a partition's queue must come after it, so
+                    // every run closes before the connection buffers in memory again.
+                    stalled = false;
+                    if let Err(err) = seal(&mut runs).await {
+                        return fanout(&per_partition_tx, Status::internal(err.to_string()));
                     }
                 }
 
@@ -312,16 +350,42 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                     return fanout(&per_partition_tx, Status::internal(msg));
                 };
 
+                let size = flight_data.encoded_len();
+                msg_count.add(1);
+                bytes_transferred.add_bytes(size);
+
+                if o_tx.is_closed() {
+                    // The receiver for this partition was dropped (e.g. a hash join partition
+                    // completed early without consuming its probe side). Don't exit: other
+                    // partitions multiplexed over the same gRPC stream still need their data.
+                    runs[sender_i] = None;
+                    continue;
+                }
+
+                if stalled {
+                    match spill(&disk_manager, &mut runs[sender_i], o_tx, &flight_data).await {
+                        Ok(spilled) => {
+                            bytes_spilled.add_bytes(spilled);
+                            continue;
+                        }
+                        Err(_) => {
+                            // Buffer it in memory, behind every run, and wait from now on.
+                            spilling = false;
+                            stalled = false;
+                            if let Err(err) = seal(&mut runs).await {
+                                return fanout(&per_partition_tx, Status::internal(err.to_string()));
+                            }
+                        }
+                    }
+                }
+
                 // We need to send the memory reservation in the same tuple as the actual message
                 // so that it gets dropped as soon as the message leaves the queue. Dropping the
                 // memory reservation means releasing the memory from the pool for that specific
                 // message
-                let size = flight_data.encoded_len();
                 memory_reservation.grow(size);
 
                 // Update memory related metrics.
-                msg_count.add(1);
-                bytes_transferred.add_bytes(size);
                 let curr_mem = memory_reservation.size();
                 if curr_mem > curr_max_mem {
                     curr_max_mem = curr_mem;
@@ -333,13 +397,9 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                     size,
                     notify: Arc::clone(&mem_available_notify_for_task),
                 };
-                if o_tx.send(Ok((flight_data, reservation))).is_err() {
-                    // The receiver for this partition was dropped (e.g. a hash join partition
-                    // completed early without consuming its probe side). Don't exit: other
-                    // partitions multiplexed over the same gRPC stream still need their data.
-                    // The rejected message releases its reservation when dropped.
-                    continue;
-                };
+                // A receiver dropped since the check above rejects the message, which then
+                // releases its reservation.
+                let _ = o_tx.send(Ok(Queued::Memory(flight_data, reservation)));
             }
         }.with_elapsed_compute(elapsed_compute));
 
@@ -358,11 +418,16 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
             }
             .flatten_stream();
 
-            let stream = stream.map_err(|err| FlightError::Tonic(Box::new(err)));
-            let stream = stream.map_ok(move |(data, _reservation)| {
+            let stream = stream.flat_map(move |queued| {
                 let _ = &task; // <- keep the task that polls data from the network alive.
-                data
+                match queued {
+                    // The reservation drops here, as the message leaves the queue.
+                    Ok(Queued::Memory(data, _reservation)) => stream::once(ready(Ok(data))).boxed(),
+                    Ok(Queued::Spilled(run)) => run.read(),
+                    Err(status) => stream::once(ready(Err(status))).boxed(),
+                }
             });
+            let stream = stream.map_err(|err| FlightError::Tonic(Box::new(err)));
             let stream = FlightRecordBatchStream::new_from_flight_data(stream);
             let stream = stream.map_err(map_flight_to_datafusion_error);
             let stream = stream.with_elapsed_compute(elapsed_compute_clone.clone());
@@ -398,7 +463,188 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
     }
 }
 
-type WorkerMsg = Result<(FlightData, FlightReservation), Status>;
+type WorkerMsg = Result<Queued, Status>;
+
+/// How long a connection holding its whole buffer budget waits for its consumers to drain it
+/// before it spills what it reads next. Longer than a consumer's ordinary pauses, so a slow
+/// consumer still slows the worker that feeds it rather than filling the disk.
+const STALL: Duration = Duration::from_secs(1);
+
+/// The bytes a stalled connection writes to one run before it starts another, so the runs a
+/// partition has read are deleted while the partitions left unread keep spilling.
+const RUN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A message in a partition's queue.
+enum Queued {
+    /// Buffered in memory, charged to the connection's budget until it leaves the queue.
+    Memory(FlightData, FlightReservation),
+    /// The partition's next messages, which the connection spilled while it stalled.
+    Spilled(Arc<SpillRun>),
+}
+
+/// Consecutive messages of one partition, which a stalled connection wrote to a spill file.
+///
+/// A run takes messages until it is sealed: by its partition's reader when the reader reaches
+/// it, or by the connection once its budget frees. The partition's later messages go to a new
+/// run or to memory, behind this one in the queue, so its messages keep their order.
+struct SpillRun {
+    file: Arc<dyn SpillFile>,
+    state: tokio::sync::Mutex<RunState>,
+}
+
+struct RunState {
+    /// None once sealed.
+    writer: Option<Box<dyn AsyncSpillWriter>>,
+    /// The messages the run holds whole: a write that failed part way leaves bytes after them.
+    messages: usize,
+    bytes: u64,
+}
+
+impl SpillRun {
+    async fn create(disk_manager: &Arc<DiskManager>) -> Result<Arc<Self>> {
+        let file = disk_manager.create_tmp_file("WorkerConnection spill")?;
+        let writer = file.open_async_writer().await?;
+        Ok(Arc::new(Self {
+            file,
+            state: tokio::sync::Mutex::new(RunState {
+                writer: Some(writer),
+                messages: 0,
+                bytes: 0,
+            }),
+        }))
+    }
+
+    /// Appends one framed message unless the run is sealed or full; whether it did.
+    async fn append(&self, message: Bytes) -> Result<bool> {
+        let mut state = self.state.lock().await;
+        if state.bytes >= RUN_BYTES {
+            Self::finish(&mut state).await?;
+        }
+        let Some(writer) = state.writer.as_mut() else {
+            return Ok(false);
+        };
+        let len = message.len() as u64;
+        writer.write_all(message).await?;
+        state.messages += 1;
+        state.bytes += len;
+        Ok(true)
+    }
+
+    async fn seal(&self) -> Result<()> {
+        Self::finish(&mut *self.state.lock().await).await
+    }
+
+    async fn finish(state: &mut RunState) -> Result<()> {
+        let Some(mut writer) = state.writer.take() else {
+            return Ok(());
+        };
+        if let Err(err) = writer.finish().await {
+            let _ = writer.abort().await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// The run's messages in the order they were spilled; it is sealed first.
+    fn read(self: Arc<Self>) -> BoxStream<'static, Result<FlightData, Status>> {
+        stream::once(async move {
+            let messages = {
+                let mut state = self.state.lock().await;
+                Self::finish(&mut state).await?;
+                state.messages
+            };
+            let chunks = self.file.read_stream()?;
+            // The run, and so its file, lives until its last message is read.
+            Ok::<_, DataFusionError>(unframe(chunks, messages).map(move |message| {
+                let _ = &self;
+                message
+            }))
+        })
+        .try_flatten()
+        .map_err(|err| Status::internal(err.to_string()))
+        .boxed()
+    }
+}
+
+/// Seals every open run.
+async fn seal(runs: &mut [Option<Arc<SpillRun>>]) -> Result<()> {
+    for run in runs.iter_mut().filter_map(Option::take) {
+        run.seal().await?;
+    }
+    Ok(())
+}
+
+/// Spills `data` to the partition's open run, or to a new one it queues for the partition;
+/// the bytes it wrote.
+async fn spill(
+    disk_manager: &Arc<DiskManager>,
+    open: &mut Option<Arc<SpillRun>>,
+    o_tx: &UnboundedSender<WorkerMsg>,
+    data: &FlightData,
+) -> Result<usize> {
+    let message = frame(data)?;
+    let len = message.len();
+    if let Some(run) = open
+        && run.append(message.clone()).await?
+    {
+        return Ok(len);
+    }
+    let run = SpillRun::create(disk_manager).await?;
+    // Unqueued, the run cannot be sealed yet.
+    run.append(message).await?;
+    *open = Some(Arc::clone(&run));
+    let _ = o_tx.send(Ok(Queued::Spilled(run)));
+    Ok(len)
+}
+
+/// A message as a run holds it: its encoded length, then the encoded [FlightData].
+fn frame(data: &FlightData) -> Result<Bytes> {
+    let len = data.encoded_len();
+    let mut framed = BytesMut::with_capacity(8 + len);
+    framed.put_u64_le(len as u64);
+    data.encode(&mut framed)
+        .map_err(|err| internal_datafusion_err!("spilling a message: {err}"))?;
+    Ok(framed.freeze())
+}
+
+/// The first `messages` framed messages of a run's bytes.
+fn unframe(
+    chunks: BoxStream<'static, Result<Bytes>>,
+    messages: usize,
+) -> impl Stream<Item = Result<FlightData>> + Send {
+    stream::try_unfold(
+        (chunks, BytesMut::new(), messages),
+        |(mut chunks, mut buffered, left)| async move {
+            if left == 0 {
+                return Ok(None);
+            }
+            loop {
+                if buffered.len() >= 8 {
+                    let len = (&buffered[..8]).get_u64_le();
+                    let end = 8 + len as usize;
+                    if buffered.len() >= end {
+                        buffered.advance(8);
+                        let message = buffered.split_to(len as usize).freeze();
+                        let data = FlightData::decode(message)
+                            .map_err(|err| internal_datafusion_err!("spilled message: {err}"))?;
+                        return Ok(Some((data, (chunks, buffered, left - 1))));
+                    }
+                }
+                match chunks.next().await {
+                    Some(chunk) => buffered.extend_from_slice(&chunk?),
+                    None => return internal_err!("a spill run ends before its last message"),
+                }
+            }
+        },
+    )
+}
+
+/// Waits until `reservation` holds less than `budget`.
+async fn below(reservation: &MemoryReservation, budget: usize, notify: &Notify) {
+    while reservation.size() >= budget {
+        notify.notified().await;
+    }
+}
 
 /// Release queued bytes on consumption, receiver cancellation, or a failed send.
 /// Waking the shared reader is necessary even when no consumer polls this partition again.
