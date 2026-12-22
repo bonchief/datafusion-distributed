@@ -230,7 +230,9 @@ mod tests {
     use crate::worker::test_utils::worker_handles::TcpWorkerHandle;
     use crate::{DistributedConfig, DistributedExt};
     use datafusion::arrow::array::Int32Array;
-    use datafusion::prelude::SessionContext;
+    use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+    use datafusion::prelude::{SessionConfig, SessionContext};
     use std::time::Duration;
     use test_case::test_case;
     use uuid::Uuid;
@@ -246,28 +248,29 @@ mod tests {
     #[test_case(DropWhen::AfterBuffering; "after_buffering")]
     #[tokio::test]
     async fn abandoned_probe_does_not_block_sibling(when: DropWhen) -> Result<()> {
-        let fixture = Fixture::new().await?;
+        let fixture = Fixture::new(128).await?;
         let idle = fixture.stream(0)?;
-        let mut active = Box::pin(fixture.stream(1)?.try_collect::<Vec<_>>());
-        match when {
-            DropWhen::BeforeSetup => {}
-            DropWhen::AfterSetup => fixture.wait_for_setup().await?,
-            DropWhen::AfterBuffering => {
-                // The idle partition fills the budget, and the connection waits for its
-                // consumers to drain it before it spills.
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(200), &mut active)
-                        .await
-                        .is_err()
-                );
-                assert!(fixture.ctx.memory_pool().reserved() >= 128);
+        let active = fixture.stream(1)?;
+        let batches = match when {
+            DropWhen::BeforeSetup => {
+                // Models an inner join dropping an untouched probe after finding an empty build.
+                drop(idle);
+                collect(active).await?
             }
-        }
-        // Models an inner join dropping an untouched probe after finding an empty build.
-        drop(idle);
-        let batches = tokio::time::timeout(Duration::from_secs(5), active)
-            .await
-            .expect("abandoned probe must not block its sibling")?;
+            DropWhen::AfterSetup => {
+                fixture.wait_for_setup().await?;
+                drop(idle);
+                collect(active).await?
+            }
+            DropWhen::AfterBuffering => {
+                // The idle partition holds its share in memory and the rest on disk.
+                let batches = collect(active).await?;
+                assert!(fixture.ctx.memory_pool().reserved() > 0);
+                assert!(fixture.bytes_spilled() > 0);
+                drop(idle);
+                batches
+            }
+        };
         assert_values(&batches);
         // Keep the connection pool alive: cancellation must not depend on dropping the pool.
         assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
@@ -277,22 +280,15 @@ mod tests {
 
     #[tokio::test]
     async fn live_unpolled_partition_spills_so_its_sibling_completes() -> Result<()> {
-        let fixture = Fixture::new().await?;
+        let fixture = Fixture::new(128).await?;
         // Models a join's probe, executed but not read until its build side loads, sharing a
         // connection with the partition that build side is read from.
         let idle = fixture.stream(0)?;
-        let active = tokio::time::timeout(
-            Duration::from_secs(5),
-            fixture.stream(1)?.try_collect::<Vec<_>>(),
-        )
-        .await
-        .expect("a stalled connection should spill, not hold back a partition being read")?;
+        let active = collect(fixture.stream(1)?).await?;
         assert_values(&active);
         assert!(fixture.bytes_spilled() > 0);
 
-        let idle = tokio::time::timeout(Duration::from_secs(5), idle.try_collect::<Vec<_>>())
-            .await
-            .expect("the idle partition reads its spilled messages back")?;
+        let idle = collect(idle).await?;
         assert_values(&idle);
         assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
         fixture.wait_for_no_spill_files().await;
@@ -300,21 +296,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partitions_read_as_they_arrive_do_not_spill() -> Result<()> {
-        let fixture = Fixture::new().await?;
-        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
-            futures::try_join!(
-                fixture.stream(0)?.try_collect::<Vec<_>>(),
-                fixture.stream(1)?.try_collect::<Vec<_>>(),
-            )
-        })
-        .await
-        .expect("both partitions read")?;
-        assert_values(&first);
-        assert_values(&second);
+    async fn connection_within_its_budget_does_not_spill() -> Result<()> {
+        let fixture = Fixture::new(1024 * 1024).await?;
+        let idle = fixture.stream(0)?;
+        assert_values(&collect(fixture.stream(1)?).await?);
+        assert_values(&collect(idle).await?);
         assert_eq!(fixture.bytes_spilled(), 0);
         assert_eq!(fixture.ctx.memory_pool().reserved(), 0);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_spill_fails_its_partition_naming_it_and_the_error() -> Result<()> {
+        let disk = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(disk)
+            .build_arc()?;
+        let fixture = Fixture::with_runtime(128, runtime).await?;
+        let idle = fixture.stream(0)?;
+        // Runs the connection; this partition may fail too once it holds its share.
+        let _ = collect(fixture.stream(1)?).await;
+
+        let err = collect(idle)
+            .await
+            .expect_err("a partition whose spill failed ends with the error");
+        let message = err.to_string();
+        assert!(
+            message.contains("could not spill partition 0 of 0..2"),
+            "{message}"
+        );
+        assert!(message.contains("DiskManager is disabled"), "{message}");
+        Ok(())
+    }
+
+    async fn collect(stream: BoxStream<'static, Result<RecordBatch>>) -> Result<Vec<RecordBatch>> {
+        tokio::time::timeout(Duration::from_secs(5), stream.try_collect::<Vec<_>>())
+            .await
+            .expect("a partition is not held back by its siblings")
     }
 
     fn assert_values(batches: &[RecordBatch]) {
@@ -342,7 +360,11 @@ mod tests {
     }
 
     impl Fixture {
-        async fn new() -> Result<Self> {
+        async fn new(budget: usize) -> Result<Self> {
+            Self::with_runtime(budget, Arc::new(RuntimeEnv::default())).await
+        }
+
+        async fn with_runtime(budget: usize, runtime: Arc<RuntimeEnv>) -> Result<Self> {
             // Each partition holds 0..1024 in four batches, so a partition read back from both
             // memory and disk shows whether its messages kept their order.
             let batches = (0..4)
@@ -364,10 +386,10 @@ mod tests {
             .await?;
             let query_id = Uuid::new_v4();
             worker.register_plan(query_id).await?;
-            let ctx = SessionContext::new()
+            let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime)
                 .with_distributed_option_extension(DistributedConfig::default())
                 .with_distributed_channel_resolver(DefaultChannelResolver::default())
-                .with_distributed_worker_connection_buffer_budget_bytes(128)?
+                .with_distributed_worker_connection_buffer_budget_bytes(budget)?
                 .task_ctx();
             let stage = RemoteStage {
                 query_id,

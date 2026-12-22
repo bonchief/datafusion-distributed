@@ -556,11 +556,10 @@ pub trait DistributedExt: Sized {
     /// Same as [DistributedExt::with_distributed_partial_reduce] but with an in-place mutation.
     fn set_distributed_partial_reduce(&mut self, enabled: bool) -> Result<(), DataFusionError>;
 
-    /// Sets the soft byte budget that each per-worker connection will buffer in memory before
-    /// pausing the gRPC pull from that worker. Per-partition channels are unbounded (to avoid
-    /// head-of-line blocking between sibling partitions), so backpressure is enforced globally
-    /// per worker connection using this budget. A connection whose budget stays full for a
-    /// second spills what it reads next to the runtime's disk manager until the budget frees.
+    /// Sets the soft byte budget that each per-worker connection buffers in memory. Once it is
+    /// full, a partition holding its share of it spills what it receives next to the runtime's
+    /// disk manager until it drains, so a partition that is not read cannot hold back its
+    /// siblings. A partition whose spill fails fails with that error.
     fn with_distributed_worker_connection_buffer_budget_bytes(
         self,
         budget_bytes: usize,

@@ -77,17 +77,16 @@ extensions_options! {
         /// Disabled by default because its effectiveness is workload-dependent: it helps when
         /// aggregation significantly reduces cardinality, but adds overhead when it does not.
         pub partial_reduce: bool, default = false
-        /// Soft byte budget that each per-worker connection will buffer in memory before pausing
-        /// the gRPC pull from that worker. Per-partition channels are unbounded (to avoid
-        /// head-of-line blocking between sibling partitions), so backpressure is enforced
-        /// globally per [WorkerConnection] using this budget. A single message larger than this
-        /// budget will still be admitted (otherwise we would livelock), so the actual peak per
-        /// connection is `worker_connection_buffer_budget_bytes + max_message_size`.
-        /// A connection whose consumers leave its budget full for a second (a partition that is
-        /// live but not read, such as a join's probe while its build side loads) spills what it
-        /// reads next to the runtime's disk manager until the budget frees, so the partitions
-        /// multiplexed with it keep receiving their data. Without a disk manager, or once its
-        /// space is used up, the connection waits for its consumers instead.
+        /// Soft byte budget that each per-worker connection buffers in memory for the partitions
+        /// it multiplexes. To avoid head-of-line blocking between sibling partitions, the
+        /// connection never stops reading for its consumers: once the budget is full, a partition
+        /// holding its share of it (the budget divided by the connection's partitions) spills
+        /// what it receives next to the runtime's disk manager until it drains, and a partition
+        /// holding less keeps buffering in memory. So a partition that is live but not read (a
+        /// join's probe while its build side loads) cannot hold back the partitions multiplexed
+        /// with it. Memory per connection stays
+        /// below twice the budget plus one message per partition. A partition whose spill fails
+        /// (no disk manager, or its space is used up) fails with that error.
         pub worker_connection_buffer_budget_bytes: usize, default = 64 * 1024 * 1024
         /// Calculates the task count of the different stages at execution time, based on runtime
         /// information collected by sampling at the head of the stages.
