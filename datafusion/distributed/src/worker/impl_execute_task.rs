@@ -1,9 +1,12 @@
 use crate::ExecuteTaskRequest;
 use crate::common::catch_panic_stream;
 use crate::worker::worker_service::Worker;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{Result, exec_err, internal_datafusion_err};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::Partitioning;
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
@@ -11,6 +14,28 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const WAIT_PLAN_TIMEOUT_SECS: u64 = 10;
+
+/// Only an adaptive transport needs source key positions to price the vector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HashRequest {
+    Ordinary,
+    Fixed,
+    Adaptive,
+}
+
+/// Proof that these streams came from execute_group_output. Use the actual
+/// producer columns, never a field name supplied by the incoming data.
+#[derive(Clone)]
+pub(crate) struct GroupPayload {
+    pub(crate) schema: SchemaRef,
+    pub(crate) columns: Arc<[usize]>,
+}
+
+pub(crate) struct PartitionStreams {
+    pub(crate) streams: Vec<SendableRecordBatchStream>,
+    pub(crate) context: Arc<TaskContext>,
+    pub(crate) groups: Option<GroupPayload>,
+}
 
 /// Builds several per-partition streams by retrieving the appropriate entry from [TaskDataEntries]
 /// based on the task key extracted from [ExecuteTaskRequest].
@@ -22,14 +47,17 @@ impl Worker {
         &self,
         request: ExecuteTaskRequest,
     ) -> Result<(Vec<SendableRecordBatchStream>, Arc<TaskContext>)> {
-        self.execute_partition_range(request, false).await
+        let output = self
+            .execute_partition_range(request, HashRequest::Ordinary)
+            .await?;
+        Ok((output.streams, output.context))
     }
 
     pub(crate) async fn execute_partition_range(
         &self,
         request: ExecuteTaskRequest,
-        grouped: bool,
-    ) -> Result<(Vec<SendableRecordBatchStream>, Arc<TaskContext>)> {
+        hashes: HashRequest,
+    ) -> Result<PartitionStreams> {
         let entry = self
             .task_data_entries
             .get_with(request.task_key, async { Default::default() })
@@ -48,11 +76,32 @@ impl Worker {
         .map_err(DataFusionError::Shared)?;
         task_data.task_data_metrics.mark_execution_started_once();
 
+        let grouped = hashes != HashRequest::Ordinary;
         let (plan, carry) = task_data.plan(request.producer_head, grouped)?;
         let outcome_tracker = task_data.outcome_tracker;
         let task_ctx = task_data.task_ctx;
         let partition_count = plan.properties().partitioning.partition_count();
         let plan_name = plan.name();
+        let exchange = if carry {
+            Some(
+                plan.downcast_ref::<RepartitionExec>()
+                    .ok_or_else(|| internal_datafusion_err!("Missing grouped producer"))?,
+            )
+        } else {
+            None
+        };
+        // DataFusion validates the full route in execute_group_output.
+        // Its worker-selection salt is a literal, never a payload column.
+        let groups = match (hashes, exchange.map(|exec| exec.partitioning())) {
+            (HashRequest::Adaptive, Some(Partitioning::Hash(keys, _))) => Some(GroupPayload {
+                schema: plan.schema(),
+                columns: keys
+                    .iter()
+                    .filter_map(|expr| expr.downcast_ref::<Column>().map(Column::index))
+                    .collect(),
+            }),
+            _ => None,
+        };
 
         // Execute all the requested partitions at once, and collect all the streams so that they
         // can be merged into a single one at the end of this function.
@@ -67,10 +116,7 @@ impl Worker {
 
             // Catch panics inside the tracker so that they are recorded as the task's failure,
             // and so that a panic fails the query with an error whichever caller polls the stream.
-            let stream = if carry {
-                let exchange = plan
-                    .downcast_ref::<RepartitionExec>()
-                    .ok_or_else(|| internal_datafusion_err!("Missing grouped producer"))?;
+            let stream = if let Some(exchange) = exchange {
                 let stream = exchange.execute_group_output(partition, Arc::clone(&task_ctx))?;
                 if grouped {
                     stream
@@ -94,7 +140,11 @@ impl Worker {
             let stream = outcome_tracker.track(catch_panic_stream(stream));
             streams.push(Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream)) as _);
         }
-        Ok((streams, task_ctx))
+        Ok(PartitionStreams {
+            streams,
+            context: task_ctx,
+            groups,
+        })
     }
 }
 

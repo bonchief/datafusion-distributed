@@ -1,6 +1,7 @@
 use super::TASK_KEY_QUERY_ID_HEADER;
 use super::errors::{datafusion_error_to_tonic_status, map_status_to_datafusion_error};
 use super::generated::worker as pb;
+use super::group_hash::{self, Policy};
 use super::spawn_select_all::spawn_select_all;
 
 use crate::common::{deserialize_uuid, now_ns};
@@ -13,10 +14,10 @@ use crate::{
     WorkerResolver, WorkerToCoordinatorMsg,
 };
 
-use crate::worker::{CoordinatorChannelResult, GROUP_HASH_HEADER, GROUP_HASH_VERSION};
+use crate::worker::{CoordinatorChannelResult, GROUP_HASH_HEADER, GROUP_HASH_VERSION, HashRequest};
 use arrow_flight::FlightData;
-use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
-use arrow_flight::error::FlightError;
+use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
+use arrow_flight::error::{FlightError, Result as FlightResult};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions};
@@ -150,13 +151,17 @@ impl pb::worker_service_server::WorkerService for Worker {
         check_task_key_headers(&metadata, &request.task_key)?;
         let partition_range = request.target_partition_start..request.target_partition_end;
 
-        let grouped = metadata
-            .get(GROUP_HASH_HEADER)
-            .is_some_and(|value| value.as_bytes() == GROUP_HASH_VERSION.as_bytes());
-        let (arrow_streams, task_ctx) = self
-            .execute_partition_range(request, grouped)
+        let hashes = match metadata.get(GROUP_HASH_HEADER).and_then(|v| v.to_str().ok()) {
+            Some(group_hash::ADAPTIVE) => HashRequest::Adaptive,
+            Some(GROUP_HASH_VERSION) => HashRequest::Fixed,
+            _ => HashRequest::Ordinary,
+        };
+        let output = self
+            .execute_partition_range(request, hashes)
             .await
             .map_err(datafusion_error_to_tonic_status)?;
+        let task_ctx = output.context;
+        let arrow_streams = output.streams;
 
         let d_cfg = DistributedConfig::from_config_options(task_ctx.session_config().options())
             .map_err(datafusion_error_to_tonic_status)?;
@@ -172,8 +177,15 @@ impl pb::worker_service_server::WorkerService for Worker {
         let size = self.max_message_size.unwrap_or(usize::MAX);
         let mut flight_streams = Vec::with_capacity(arrow_streams.len());
         for (partition, arrow_stream) in partition_range.zip(arrow_streams) {
-            let flight_stream =
-                build_flight_data_stream(arrow_stream, compression, size)?.map(move |msg| {
+            let policy = output.groups.clone().map(|groups| {
+                Policy::new(
+                    groups,
+                    Arc::clone(task_ctx.memory_pool()),
+                    compression.is_some(),
+                )
+            });
+            let flight_stream = build_flight_data_stream(arrow_stream, compression, size, policy)?
+                .map(move |msg| {
                     // For each FlightData produced by this stream, mark it with the appropriate
                     // partition. This stream will be merged with several others from other partitions,
                     // so marking it with the original partition allows it to be deconstructed into
@@ -439,42 +451,44 @@ fn missing(field: &'static str) -> impl FnOnce() -> Status {
     move || Status::invalid_argument(format!("Missing field '{field}'"))
 }
 
+pub(super) fn encoder(options: IpcWriteOptions, max_size: usize) -> FlightDataEncoderBuilder {
+    // Preserve dictionary encodings. Each new schema starts a fresh dictionary
+    // context. The frame size is a fragmentation target, not a hard limit.
+    FlightDataEncoderBuilder::new()
+        .with_options(options)
+        .with_dictionary_handling(DictionaryHandling::Resend)
+        .with_max_flight_data_size(max_size.max(1))
+}
+
 fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
-    max_flight_data_size: usize,
-) -> datafusion::common::Result<FlightDataEncoder, Status> {
-    let stream = FlightDataEncoderBuilder::new()
-        .with_options(
-            IpcWriteOptions::default()
-                .try_with_compression(compression_type)
-                .map_err(|err| Status::internal(err.to_string()))?,
-        )
-        .with_schema(stream.schema())
-        // This tells the encoder to send dictionaries across the wire as-is.
-        // The alternative (`DictionaryHandling::Hydrate`) would expand the dictionaries
-        // into their value types, which can potentially blow up the size of the data transfer.
-        // The main reason to use `DictionaryHandling::Hydrate` is for compatibility with clients
-        // that do not support dictionaries, but since we are using the same server/client on both
-        // sides, we can safely use `DictionaryHandling::Resend`.
-        // Note that we do garbage collection of unused dictionary values above, so we are not sending
-        // unused dictionary values over the wire.
-        .with_dictionary_handling(DictionaryHandling::Resend)
-        // Set by Worker::with_max_message_size, unlimited by default.
-        // Unlimited sizes require servers and clients to also be configured to handle them.
-        // They avoid splitting RecordBatches into multiple FlightData messages, which could add
-        // significant overhead for large RecordBatches.
-        // The only reason to split them really is if the client/server are configured with a message size limit,
-        // which mainly makes sense in a public network scenario where you want to avoid DoS attacks.
-        // This is a fragmentation target, not a hard limit: one wide value may still exceed it.
-        .with_max_flight_data_size(max_flight_data_size.max(1))
-        .build(
-            stream
-                // Apply garbage collection of dictionary and view arrays before sending over the network
-                .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
-                .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
-        );
-    Ok(stream)
+    max_size: usize,
+    mut policy: Option<Policy>,
+) -> Result<BoxStream<'static, FlightResult<FlightData>>, Status> {
+    let options = IpcWriteOptions::default()
+        .try_with_compression(compression_type)
+        .map_err(|err| Status::internal(err.to_string()))?;
+    let schema = stream.schema();
+    let adaptive = policy.is_some();
+    let batches = stream
+        .map(move |result| {
+            let batch = result?;
+            let payload = match &mut policy {
+                Some(policy) => policy.select(batch)?,
+                None => batch,
+            };
+            garbage_collect_arrays(payload)
+        })
+        .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err))));
+    if adaptive {
+        Ok(group_hash::encode(batches.boxed(), options, max_size))
+    } else {
+        Ok(encoder(options, max_size)
+            .with_schema(schema)
+            .build(batches)
+            .boxed())
+    }
 }
 
 /// Garbage collects values sub-arrays.

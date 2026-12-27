@@ -2,11 +2,13 @@ use super::TASK_KEY_QUERY_ID_HEADER;
 use super::channel_resolver::BoxCloneSyncChannel;
 use super::errors::{map_flight_to_datafusion_error, map_status_to_datafusion_error};
 use super::generated::worker as pb;
+use super::group_hash;
 use super::tonic_ext::PARTITION_WINDOW;
 use crate::common::{RetryOutcome, on_drop_stream, serialize_uuid};
 use crate::grpc::errors::tonic_status_to_datafusion_error;
 use crate::grpc::generated::worker::FlightAppMetadata;
 use crate::metrics::metrics_set_proto_to_df;
+use crate::worker::{GROUP_HASH_HEADER, GROUP_HASH_VERSION};
 use crate::{
     BytesMetricExt, CoordinatorToWorkerMsg, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
     ExecuteTaskRequest, FirstLatencyMetric, GetWorkerInfoRequest, GetWorkerInfoResponse,
@@ -15,7 +17,7 @@ use crate::{
     TaskCompletedDynamicFilters, TaskDynamicFilter, TaskKey, TaskMetrics, WorkUnitBatch,
     WorkUnitFeedDeclaration, WorkUnitMsg, WorkerChannel, WorkerToCoordinatorMsg,
 };
-use arrow_flight::decode::FlightRecordBatchStream;
+use arrow_flight::decode::{DecodedPayload, FlightDataDecoder, FlightRecordBatchStream};
 use arrow_flight::error::FlightError;
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
@@ -159,6 +161,17 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         MetricBuilder::new(&metrics).build(MetricValue::ElapsedCompute(elapsed_compute.clone()));
 
         let mut metadata = MetadataMap::from_headers(headers);
+        // Upgrade only a grouped request. An older server that does not
+        // recognize this version returns ordinary rows for local rehashing.
+        let adaptive = metadata
+            .get(GROUP_HASH_HEADER)
+            .is_some_and(|v| v.as_bytes() == GROUP_HASH_VERSION.as_bytes());
+        if adaptive {
+            metadata.insert(
+                GROUP_HASH_HEADER,
+                AsciiMetadataValue::from_static(group_hash::ADAPTIVE),
+            );
+        }
         set_task_key_headers(&mut metadata, &request.task_key);
         let task_key = encode_task_key(request.task_key);
         let producer_head = encode_producer_head(request.producer_head, ctx)?;
@@ -216,7 +229,31 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 })
                 .map_err(|err| FlightError::Tonic(Box::new(err)));
 
-                let stream = FlightRecordBatchStream::new_from_flight_data(flight_data)
+                let decoder = FlightDataDecoder::new(flight_data);
+                let batches = if adaptive {
+                    // Arrow resets its dictionaries on a schema change. The
+                    // grouped exchange validates each resulting batch before
+                    // exposing a single stable layout to the aggregate.
+                    let changes = MetricBuilder::new(&metrics)
+                        .counter("shuffle_hash_layout_changes", partition);
+                    let mut started = false;
+                    Either::Left(decoder.try_filter_map(move |frame| {
+                        ready(Ok(match frame.payload {
+                            DecodedPayload::RecordBatch(batch) => Some(batch),
+                            DecodedPayload::Schema(_) => {
+                                if started {
+                                    changes.add(1);
+                                }
+                                started = true;
+                                None
+                            }
+                            DecodedPayload::None => None,
+                        }))
+                    }))
+                } else {
+                    Either::Right(FlightRecordBatchStream::new(decoder))
+                };
+                let stream = batches
                     .map_err(map_flight_to_datafusion_error)
                     .with_elapsed_compute(elapsed_compute.clone());
                 let pool = Arc::clone(ctx.memory_pool());

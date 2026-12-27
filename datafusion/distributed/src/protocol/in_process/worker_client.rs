@@ -1,4 +1,4 @@
-use crate::worker::{GROUP_HASH_HEADER, GROUP_HASH_VERSION};
+use crate::worker::{GROUP_HASH_HEADER, GROUP_HASH_VERSION, HashRequest};
 use crate::{
     CoordinatorToWorkerMsg, ExecuteTaskRequest, GetWorkerInfoRequest, GetWorkerInfoResponse,
     SetPlanRequest, Worker, WorkerChannel, WorkerToCoordinatorMsg,
@@ -49,14 +49,15 @@ impl WorkerChannel for InProcessWorkerClient {
         _metrics: ExecutionPlanMetricsSet,
         _task_ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
-        let grouped = headers
-            .get(GROUP_HASH_HEADER)
-            .is_some_and(|value| value.as_bytes() == GROUP_HASH_VERSION.as_bytes());
-        let (result, _) = self
+        let request_hashes = match headers.get(GROUP_HASH_HEADER).and_then(|v| v.to_str().ok()) {
+            Some(GROUP_HASH_VERSION) => HashRequest::Fixed,
+            _ => HashRequest::Ordinary,
+        };
+        let output = self
             .local_worker
-            .execute_partition_range(request, grouped)
+            .execute_partition_range(request, request_hashes)
             .await?;
-        Ok(result.into_iter().map(|v| v.boxed()).collect())
+        Ok(output.streams.into_iter().map(|v| v.boxed()).collect())
     }
 
     async fn get_worker_info(
