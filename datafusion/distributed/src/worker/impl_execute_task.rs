@@ -1,11 +1,14 @@
 use crate::ExecuteTaskRequest;
 use crate::common::catch_panic_stream;
 use crate::worker::worker_service::Worker;
+#[cfg(feature = "grpc")]
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{Result, exec_err, internal_datafusion_err};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+#[cfg(feature = "grpc")]
 use datafusion::physical_expr::Partitioning;
+#[cfg(feature = "grpc")]
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -20,11 +23,13 @@ const WAIT_PLAN_TIMEOUT_SECS: u64 = 10;
 pub(crate) enum HashRequest {
     Ordinary,
     Fixed,
+    #[cfg(feature = "grpc")]
     Adaptive,
 }
 
 /// Proof that these streams came from execute_group_output. Use the actual
 /// producer columns, never a field name supplied by the incoming data.
+#[cfg(feature = "grpc")]
 #[derive(Clone)]
 pub(crate) struct GroupPayload {
     pub(crate) schema: SchemaRef,
@@ -34,6 +39,7 @@ pub(crate) struct GroupPayload {
 pub(crate) struct PartitionStreams {
     pub(crate) streams: Vec<SendableRecordBatchStream>,
     pub(crate) context: Arc<TaskContext>,
+    #[cfg(feature = "grpc")]
     pub(crate) groups: Option<GroupPayload>,
 }
 
@@ -92,7 +98,8 @@ impl Worker {
         };
         // DataFusion validates the full route in execute_group_output.
         // Its worker-selection salt is a literal, never a payload column.
-        let groups = match (hashes, exchange.map(|exec| exec.partitioning())) {
+        #[cfg(feature = "grpc")]
+        let groups = match (hashes, exchange.map(RepartitionExec::partitioning)) {
             (HashRequest::Adaptive, Some(Partitioning::Hash(keys, _))) => Some(GroupPayload {
                 schema: plan.schema(),
                 columns: keys
@@ -143,6 +150,7 @@ impl Worker {
         Ok(PartitionStreams {
             streams,
             context: task_ctx,
+            #[cfg(feature = "grpc")]
             groups,
         })
     }
