@@ -1,3 +1,4 @@
+mod array_size;
 mod catch_panic;
 mod children_helpers;
 mod macros;
@@ -11,6 +12,7 @@ mod time;
 mod uuid;
 mod vec;
 
+pub(crate) use array_size::{array_slice_size, record_batch_slice_size};
 pub(crate) use catch_panic::{catch_panic, catch_panic_stream};
 pub(crate) use children_helpers::require_one_child;
 pub use maybe_encoded::MaybeEncoded;
@@ -21,4 +23,4 @@ pub(crate) use retry_outcome::RetryOutcome;
 pub(crate) use task_context_helpers::task_ctx_with_extension;
 pub(crate) use time::now_ns;
 pub(crate) use uuid::{deserialize_uuid, serialize_uuid};
-pub(crate) use vec::{element_wise_sum, vec_avg_reduce, vec_cast, vec_div, vec_mul};
+pub(crate) use vec::{element_wise_sum, vec_cast};

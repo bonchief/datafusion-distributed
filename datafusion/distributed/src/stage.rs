@@ -210,8 +210,9 @@ fn multiply_stats(stats: &Statistics, f: f32) -> Statistics {
 
 fn multiply_precision(p: Precision<usize>, f: f32) -> Precision<usize> {
     match p {
-        Precision::Exact(v) => Precision::Exact((v as f32 * f) as usize),
-        Precision::Inexact(v) => Precision::Inexact((v as f32 * f) as usize),
+        // An even share of a nonempty stage is only an estimate.
+        Precision::Exact(0) => Precision::Exact(0),
+        Precision::Exact(v) | Precision::Inexact(v) => Precision::Inexact((v as f32 * f) as usize),
         Precision::Absent => Precision::Absent,
     }
 }

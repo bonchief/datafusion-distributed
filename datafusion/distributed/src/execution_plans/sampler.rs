@@ -1,4 +1,4 @@
-use crate::common::{TreeNodeExt, require_one_child, vec_cast};
+use crate::common::{TreeNodeExt, array_slice_size, require_one_child, vec_cast};
 use crate::{
     BytesCounterMetric, BytesMetricExt, GaugeMetricExt, LatencyMetricExt, LoadInfo, MaxGaugeMetric,
     MaxLatencyMetric, P50LatencyMetric,
@@ -458,7 +458,7 @@ impl RecordBatchPeek {
         let mut result = vec![0; self.n_cols];
         for batch in self.peek.iter() {
             for (i, col) in batch.columns().iter().enumerate() {
-                result[i] += column_size(col)
+                result[i] += array_slice_size(col.as_ref());
             }
         }
         result
@@ -567,6 +567,8 @@ impl Stream for RecordBatchPeek {
     }
 }
 
+// Charge retained view buffers even when only a few of their rows are sampled.
+// The planner separately estimates the bytes those rows reference.
 fn column_size(arr: &ArrayRef) -> usize {
     arr.to_data().get_slice_memory_size().unwrap_or(0)
 }

@@ -1,4 +1,4 @@
-use crate::common::{TreeNodeExt, element_wise_sum, vec_avg_reduce, vec_div, vec_mul};
+use crate::common::{TreeNodeExt, element_wise_sum};
 use crate::coordinator::distributed::PreparedPlan;
 use crate::coordinator::query_coordinator::QueryCoordinator;
 use crate::distributed_planner::{
@@ -238,7 +238,7 @@ async fn gather_runtime_statistics(
     /// If the leaf nodes in the provided `plan` do not provide any row count estimation, there's
     /// no way for us here to estimate the % of completion of the stage during sampling. This is
     /// the default % of completion for those cases.
-    const FALLBACK_PCT_COMPLETION: f32 = 0.2;
+    const FALLBACK_PCT_COMPLETION: f64 = 0.2;
 
     let mut new_metrics = MetricsSet::new();
     let Some(sampler) = find_sampler(plan) else {
@@ -261,8 +261,9 @@ async fn gather_runtime_statistics(
     let mut rows_pulled_from_leaves = 0;
     let mut per_col_bytes_ready = vec![0usize; n_cols];
 
-    let mut ndv_pct = vec![];
-    let mut null_pct = vec![];
+    // Weight percentages by rows. Empty partitions must not dilute their siblings.
+    let mut sampled_ndv = vec![0f64; n_cols];
+    let mut sampled_nulls = vec![0f64; n_cols];
 
     let mut load_info_stream = futures::stream::select_all(per_task_load_info_stream);
     while let Some(load_info) = load_info_stream.next().await {
@@ -270,8 +271,16 @@ async fn gather_runtime_statistics(
         rows_pulled_from_leaves += load_info.rows_pulled_from_leaf;
         per_col_bytes_ready =
             element_wise_sum(per_col_bytes_ready, &load_info.per_column_bytes_ready)?;
-        ndv_pct.push(load_info.per_column_ndv_percentage);
-        null_pct.push(load_info.per_column_null_percentage);
+        if load_info.per_column_ndv_percentage.len() != n_cols
+            || load_info.per_column_null_percentage.len() != n_cols
+        {
+            return plan_err!("Expected {n_cols} NDV and null percentages per partition");
+        }
+        let weight = load_info.rows_ready as f64;
+        for i in 0..n_cols {
+            sampled_ndv[i] += load_info.per_column_ndv_percentage[i] as f64 * weight;
+            sampled_nulls[i] += load_info.per_column_null_percentage[i] as f64 * weight;
+        }
 
         partitions_with_bytes_ready_done +=
             load_info.per_column_bytes_ready.iter().any(|v| *v > 0) as usize;
@@ -292,29 +301,29 @@ async fn gather_runtime_statistics(
     }
 
     if partitions_done == 0 {
-        return Ok((zero_stats(plan.schema().fields.len()), new_metrics));
+        return Ok((Statistics::new_unknown(&plan.schema()), new_metrics));
     }
 
-    let per_col_bytes_ready = vec_div(
-        vec_mul(per_col_bytes_ready, total_partitions),
-        partitions_done,
-    );
-    let rows_ready = rows_ready * total_partitions / partitions_done;
-    let rows_pulled_from_leaves = rows_pulled_from_leaves * total_partitions / partitions_done;
-
+    let sampled_rows = rows_ready;
+    let complete = partitions_done == total_partitions && partitions_reached_eos == total_partitions;
+    let precision = |value| {
+        if complete {
+            Precision::Exact(value)
+        } else {
+            Precision::Inexact(value)
+        }
+    };
+    let expansion = total_partitions as f64 / partitions_done as f64;
     let estimated_pct_sampled = if partitions_reached_eos == partitions_done {
-        // Every sampled partition's stream reached end-of-stream, so `rows_ready` /
-        // `per_col_bytes_ready` are the partitions' final output rather than a partial snapshot —
-        // the stage is fully sampled. This is the reliable "done" signal, and it correctly covers
-        // legitimately-empty stages (which would otherwise report `rows_pulled_from_leaves == 0` and
-        // make the completion fraction 0, blowing up the `ready / fraction` extrapolation below).
+        // The partitions we heard from finished. Others may still be missing.
         1.0
     } else if let Some(estimated_driver_path_leaf_rows) = estimated_driver_path_leaf_rows(plan)
         && rows_pulled_from_leaves > 0
     {
         // The stage is still producing. Estimate how far along it is from the fraction of the
         // driver-path leaf rows consumed so far.
-        (rows_pulled_from_leaves as f32 / estimated_driver_path_leaf_rows.max(1) as f32).min(1.0)
+        (rows_pulled_from_leaves as f64 * expansion / estimated_driver_path_leaf_rows.max(1) as f64)
+            .min(1.0)
     } else {
         // We can't measure progress (no leaf-row estimate, or nothing pulled from the leaves
         // yet even though we're not at EOS): fall back rather than dividing by ~0.
@@ -326,40 +335,40 @@ async fn gather_runtime_statistics(
         (estimated_pct_sampled * 100.) as usize,
     ));
 
-    let total_num_rows = (rows_ready as f32 / estimated_pct_sampled) as usize;
-
-    if total_num_rows == 0 {
+    // Preserve every bit of a complete count. For incomplete samples expand
+    // once, before rounding. Multiplying by integer ratios discards fractions.
+    let estimate = |value: usize| {
+        if complete {
+            value
+        } else {
+            (value as f64 * expansion / estimated_pct_sampled).round() as usize
+        }
+    };
+    let total_num_rows = estimate(sampled_rows);
+    if total_num_rows == 0 && complete {
         return Ok((zero_stats(n_cols), new_metrics));
     }
 
-    let per_col_byte_size = vec_mul(per_col_bytes_ready, 1. / estimated_pct_sampled);
-    let total_byte_size: usize = per_col_byte_size.iter().sum();
+    let per_col_byte_size = per_col_bytes_ready.into_iter().map(estimate);
+    let total_byte_size = per_col_byte_size.clone().fold(0usize, usize::saturating_add);
 
     new_metrics.push(BytesCounterMetric::new_metric(
         "estimated_output_bytes",
         total_byte_size,
     ));
 
-    let ndv_pct = vec_avg_reduce(ndv_pct)?;
-    if ndv_pct.len() != n_cols {
-        return plan_err!("Expected {n_cols} ndv values, but got {}", ndv_pct.len());
-    }
-    let null_pct = vec_avg_reduce(null_pct)?;
-    if null_pct.len() != n_cols {
-        return plan_err!("Expected {n_cols} null values, but got {}", null_pct.len());
-    }
-
+    let scale = total_num_rows as f64 / sampled_rows.max(1) as f64;
     let stats = Statistics {
-        num_rows: Precision::Inexact(total_num_rows),
-        total_byte_size: Precision::Inexact(total_byte_size),
-        column_statistics: ndv_pct
+        num_rows: precision(total_num_rows),
+        total_byte_size: precision(total_byte_size),
+        column_statistics: sampled_ndv
             .into_iter()
-            .zip(null_pct)
+            .zip(sampled_nulls)
             .zip(per_col_byte_size)
-            .map(|((ndv, null), col_bytes)| ColumnStatistics {
-                null_count: Precision::Inexact((null * total_num_rows as f32) as usize),
-                distinct_count: Precision::Inexact((ndv * total_num_rows as f32) as usize),
-                byte_size: Precision::Inexact(col_bytes),
+            .map(|((ndv, nulls), col_bytes)| ColumnStatistics {
+                null_count: Precision::Inexact((nulls * scale).round() as usize),
+                distinct_count: Precision::Inexact((ndv * scale).round() as usize),
+                byte_size: precision(col_bytes),
                 max_value: Precision::Absent,
                 min_value: Precision::Absent,
                 sum_value: Precision::Absent,
