@@ -1,5 +1,9 @@
 use tonic::transport::{Endpoint, Server};
 
+/// Pin the HTTP/2 default. A polled remote partition owns this much
+/// receive credit in its task pool, separately from Flight decoding.
+pub(super) const PARTITION_WINDOW: u32 = 65_535;
+
 /// Every partition is read over its own HTTP/2 stream, and data that arrived but was not read
 /// yet counts against the connection window too. With a connection window as large as HTTP/2
 /// allows, partitions left unread only hold their own stream window, and cannot starve a sibling
@@ -38,7 +42,8 @@ pub trait EndpointExt {
 
 impl EndpointExt for Endpoint {
     fn with_distributed_datafusion_defaults(self) -> Self {
-        self.initial_connection_window_size(MAX_CONNECTION_WINDOW_SIZE)
+        self.initial_stream_window_size(PARTITION_WINDOW)
+            .initial_connection_window_size(MAX_CONNECTION_WINDOW_SIZE)
             // An adaptive window replaces the connection window set above with HTTP/2's 64 KiB
             // default, so it must stay off even if the caller enabled it.
             .http2_adaptive_window(false)

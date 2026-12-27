@@ -2,7 +2,8 @@ use super::TASK_KEY_QUERY_ID_HEADER;
 use super::channel_resolver::BoxCloneSyncChannel;
 use super::errors::{map_flight_to_datafusion_error, map_status_to_datafusion_error};
 use super::generated::worker as pb;
-use crate::common::{RetryOutcome, serialize_uuid};
+use super::tonic_ext::PARTITION_WINDOW;
+use crate::common::{RetryOutcome, on_drop_stream, serialize_uuid};
 use crate::grpc::errors::tonic_status_to_datafusion_error;
 use crate::grpc::generated::worker::FlightAppMetadata;
 use crate::metrics::metrics_set_proto_to_df;
@@ -21,6 +22,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::common::instant::Instant;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::physical_expr_common::metrics::{Count, Label, MetricBuilder, MetricValue, Time};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_proto::protobuf;
@@ -214,10 +216,19 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 })
                 .map_err(|err| FlightError::Tonic(Box::new(err)));
 
-                FlightRecordBatchStream::new_from_flight_data(flight_data)
+                let stream = FlightRecordBatchStream::new_from_flight_data(flight_data)
                     .map_err(map_flight_to_datafusion_error)
-                    .with_elapsed_compute(elapsed_compute.clone())
-                    .boxed()
+                    .with_elapsed_compute(elapsed_compute.clone());
+                let pool = Arc::clone(ctx.memory_pool());
+                // A stream dropped before its first poll opens no request. Admit
+                // the receive window before sending, and never wait for a sibling.
+                async move {
+                    let credit = MemoryConsumer::new("WorkerPartition").register(&pool);
+                    credit.try_grow(PARTITION_WINDOW as usize)?;
+                    Ok::<_, DataFusionError>(on_drop_stream(stream, move || drop(credit)))
+                }
+                .try_flatten_stream()
+                .boxed()
             })
             .collect();
 

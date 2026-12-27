@@ -48,13 +48,19 @@ where
                     };
                     let Some(msg) = msg else { return };
 
-                    if let Ok(msg) = &msg {
-                        reservation.grow(msg.get_memory_size());
-                    }
-
-                    if in_tx.send(msg).await.is_err() {
+                    // Every active partition may have its own queue. Refuse an
+                    // unfunded frame before enqueueing it, and deliver the error
+                    // behind any already admitted frames.
+                    let msg = msg.and_then(|frame| {
+                        reservation
+                            .try_grow(frame.get_memory_size())
+                            .map_err(|e| Err::from(datafusion_error_to_tonic_status(e)))?;
+                        Ok(frame)
+                    });
+                    let failed = msg.is_err();
+                    if in_tx.send(msg).await.is_err() || failed {
                         return;
-                    };
+                    }
                 }
             })
             .await;
