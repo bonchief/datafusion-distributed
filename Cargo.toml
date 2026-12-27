@@ -15,14 +15,14 @@ default-members = ["datafusion/distributed"]
 resolver = "3"
 
 [workspace.dependencies]
-datafusion = { git = "https://github.com/bonchief/datafusion.git", rev = "044afac3710d571b0f1b083c818b580df1b59aa3", default-features = false }
-datafusion-proto = { git = "https://github.com/bonchief/datafusion.git", rev = "044afac3710d571b0f1b083c818b580df1b59aa3", default-features = false }
-datafusion-cli = { git = "https://github.com/bonchief/datafusion.git", rev = "044afac3710d571b0f1b083c818b580df1b59aa3", default-features = false }
+datafusion = { git = "https://github.com/bonchief/datafusion.git", rev = "d700767226433df65fbe06b14e81b3a76184634b", default-features = false }
+datafusion-proto = { git = "https://github.com/bonchief/datafusion.git", rev = "d700767226433df65fbe06b14e81b3a76184634b", default-features = false }
+datafusion-cli = { git = "https://github.com/bonchief/datafusion.git", rev = "d700767226433df65fbe06b14e81b3a76184634b", default-features = false }
 
 # The Iceberg adapter depends on Apache DataFusion directly. Keep its
 # execution plans on the same physical-plan traits as the worker.
 [patch."https://github.com/apache/datafusion.git"]
-datafusion = { git = "https://github.com/bonchief/datafusion.git", rev = "044afac3710d571b0f1b083c818b580df1b59aa3" }
+datafusion = { git = "https://github.com/bonchief/datafusion.git", rev = "d700767226433df65fbe06b14e81b3a76184634b" }
 
 [workspace.lints.clippy]
 disallowed_types = "deny"
