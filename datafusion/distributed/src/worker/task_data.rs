@@ -22,7 +22,9 @@ pub struct TaskData {
     /// Task context suitable for execute different partitions from the same task.
     pub(crate) task_ctx: Arc<TaskContext>,
     pub(crate) base_plan: Arc<dyn ExecutionPlan>,
-    pub(crate) final_plan: Arc<OnceLockResult<Arc<dyn ExecutionPlan>>>,
+    // A task owns one repartition state. The first request selects the
+    // producer layout for all output partitions, including mixed peers.
+    pub(crate) final_plan: Arc<OnceLockResult<(Arc<dyn ExecutionPlan>, bool)>>,
     /// Sender half of the metrics channel. `impl_coordinator_channel` takes this (via
     /// `Option::take`) when the coordinator channel reaches EOS, sending the collected metrics
     /// back to the coordinator through the `CoordinatorChannel` side channel.
@@ -156,15 +158,23 @@ fn max_latency_metric(name: &'static str, value: &MaxLatencyMetric) -> Arc<Metri
 }
 
 impl TaskData {
-    pub(crate) fn plan(&self, producer_head: ProducerHead) -> Result<Arc<dyn ExecutionPlan>> {
+    pub(crate) fn plan(
+        &self,
+        producer_head: ProducerHead,
+        grouped: bool,
+    ) -> Result<(Arc<dyn ExecutionPlan>, bool)> {
         let result = self.final_plan.get_or_init(|| {
             let producer_head =
                 producer_head.ensure_decoded(self.base_plan.schema(), &self.task_ctx)?;
 
-            Ok(producer_head.insert(Arc::clone(&self.base_plan))?)
+            let carry = grouped && matches!(
+                producer_head,
+                ProducerHead::RepartitionExec { preserve_order: false, .. }
+            );
+            Ok((producer_head.insert(Arc::clone(&self.base_plan))?, carry))
         });
         match result {
-            Ok(plan) => Ok(Arc::clone(plan)),
+            Ok((plan, carry)) => Ok((Arc::clone(plan), *carry)),
             Err(err) => Err(DataFusionError::Shared(Arc::clone(err))),
         }
     }

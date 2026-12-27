@@ -18,3 +18,8 @@ pub use session_builder::{
 };
 pub use task_data::TaskData;
 pub use worker_service::Worker;
+
+/// Internal execute-task capability. The config prefix is reserved against
+/// passthrough headers. An unaware transport can omit it and send ordinary rows.
+pub(crate) const GROUP_HASH_HEADER: &str = "x-datafusion-distributed-config-group-hash";
+pub(crate) const GROUP_HASH_VERSION: &str = "1";

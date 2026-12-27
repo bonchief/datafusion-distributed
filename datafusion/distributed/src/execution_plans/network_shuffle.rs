@@ -4,21 +4,26 @@ use crate::execution_plans::common::{salted_partitioning, scale_partitioning};
 use crate::stage::{LocalStage, Stage};
 use crate::worker::WorkerConnectionPool;
 use crate::{DistributedTaskContext, MaybeEncoded, NetworkBoundary};
+use datafusion::arrow::array::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Result, not_impl_err, plan_err};
+use datafusion::common::{Result, internal_datafusion_err, not_impl_err, plan_err};
 use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
-use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
+use datafusion::physical_plan::repartition::{GroupExchange, GroupHashLayout, RepartitionExec};
 use datafusion::physical_plan::sorts::streaming_merge::StreamingMergeBuilder;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, EmptyRecordBatchStream, ExecutionPlan, PlanProperties,
     Statistics, StatisticsArgs, apply_expression_roots,
 };
+use futures::TryStreamExt;
+use futures::stream::{BoxStream, select_all};
 use std::fmt::Formatter;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -226,6 +231,84 @@ impl NetworkShuffleExec {
             input_properties,
         ))
     }
+
+    // Responses may be from different worker versions. Only build a typed
+    // RecordBatchStream after the consumer has selected the response layout.
+    fn read_partitions(
+        &self,
+        partition: usize,
+        context: &Arc<TaskContext>,
+        grouped: bool,
+    ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
+        let Stage::Remote(remote) = &self.input_stage else {
+            return Err(internal_datafusion_err!("Expected a remote shuffle stage"));
+        };
+        let task = DistributedTaskContext::from_ctx(context);
+        let index = task.task_index;
+        let head = self.producer_head(task.task_count)?;
+        match self.mode {
+            ShuffleMode::Direct => {
+                let count = self.properties.partitioning.partition_count();
+                let start = index * count;
+                // All lanes in one consumer task share a connection group.
+                (0..remote.workers.len())
+                    .map(|producer| {
+                        self.worker_connections.read(
+                            remote,
+                            start..start + count,
+                            (producer, start + partition),
+                            head.clone(),
+                            context,
+                            grouped,
+                        )
+                    })
+                    .collect()
+            }
+            ShuffleMode::TwoPhase { .. } => Ok(vec![self.worker_connections.read(
+                remote,
+                index..index + 1,
+                (partition, index),
+                head,
+                context,
+                grouped,
+            )?]),
+        }
+    }
+}
+
+impl GroupExchange for NetworkShuffleExec {
+    fn group_partitioning(&self) -> &Partitioning {
+        &self.producer_partitioning
+    }
+
+    fn execute_grouped(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let layout = GroupHashLayout::try_new(self.schema(), self.group_partitioning())
+            .ok_or_else(|| internal_datafusion_err!("Unsupported group shuffle keys"))?;
+        let width = self.schema().fields().len();
+        let metrics = &self.worker_connections.metrics;
+        let carried = MetricBuilder::new(metrics).counter("shuffle_hash_rows", partition);
+        let rebuilt = MetricBuilder::new(metrics).counter("shuffle_rehashed_rows", partition);
+        let stream = select_all(self.read_partitions(partition, &context, true)?);
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            layout.schema(),
+            stream.and_then(move |batch| {
+                let counter = if batch.num_columns() == width {
+                    &rebuilt
+                } else {
+                    &carried
+                };
+                let result = layout.receive(batch);
+                if let Ok(batch) = &result {
+                    counter.add(batch.num_rows());
+                }
+                std::future::ready(result)
+            }),
+        )))
+    }
 }
 
 impl NetworkBoundary for NetworkShuffleExec {
@@ -319,67 +402,42 @@ impl ExecutionPlan for NetworkShuffleExec {
         Ok(Arc::new(self_clone))
     }
 
+    fn group_exchange(&self) -> Option<&dyn GroupExchange> {
+        // Mutable sampler and task state stays on the producer. No local
+        // stage or ordered stream can opt in through an Arrow field name.
+        if matches!(self.input_stage, Stage::Remote(_))
+            && self.properties.output_ordering().is_none()
+        {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn execute(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
-        let remote_stage = match &self.input_stage {
-            Stage::Local(local) => return local.execute(partition, context),
-            Stage::Remote(remote_stage) => remote_stage,
-        };
-
-        let task_context = DistributedTaskContext::from_ctx(&context);
-        let task_index = task_context.task_index;
-        let producer_task_count = remote_stage.workers.len();
-
-        let schema = self.schema();
-        let mut streams: Vec<SendableRecordBatchStream> =
-            if matches!(self.mode, ShuffleMode::Direct) {
-                // Read global partition task_index*partition_count+p from all producer tasks.
-                // All partitions for this consumer task share the same range key so the connection
-                // pool returns the same cached stream group for every partition call.
-                let partition_count = self.properties.partitioning.partition_count();
-                let off = task_index * partition_count;
-                let global_partition = off + partition;
-                let mut streams = Vec::with_capacity(producer_task_count);
-                for input_task_index in 0..producer_task_count {
-                    let stream = self.worker_connections.execute(
-                        remote_stage,
-                        off..(off + partition_count),
-                        input_task_index,
-                        global_partition,
-                        self.producer_head(task_context.task_count)?,
-                        &context,
-                    )?;
-                    streams.push(
-                        Box::pin(RecordBatchStreamAdapter::new(schema.clone(), stream))
-                            as SendableRecordBatchStream,
-                    );
-                }
-                streams
-            } else {
-                // TwoPhase: each consumer task reads from exactly one producer task.
-                let stream = self.worker_connections.execute(
-                    remote_stage,
-                    task_index..task_index + 1,
-                    partition,
-                    task_index,
-                    self.producer_head(task_context.task_count)?,
-                    &context,
-                )?;
-                vec![
-                    Box::pin(RecordBatchStreamAdapter::new(schema.clone(), stream))
-                        as SendableRecordBatchStream,
-                ]
-            };
-
+        if let Stage::Local(local) = &self.input_stage {
+            return local.execute(partition, context);
+        }
+        let mut streams = self
+            .read_partitions(partition, &context, false)?
+            .into_iter()
+            .map(|stream| {
+                Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream))
+                    as SendableRecordBatchStream
+            })
+            .collect::<Vec<_>>();
         if streams.is_empty() {
             return Ok(Box::pin(EmptyRecordBatchStream::new(self.schema())));
         }
         // When there is only one input task stream, no merging or interleaving is needed.
         if streams.len() == 1 {
-            return Ok(streams.pop().unwrap());
+            return streams
+                .pop()
+                .ok_or_else(|| internal_datafusion_err!("Missing shuffle stream"));
         }
 
         if let Some(ordering) = self.properties.output_ordering()
@@ -402,7 +460,7 @@ impl ExecutionPlan for NetworkShuffleExec {
         } else {
             Ok(Box::pin(RecordBatchStreamAdapter::new(
                 self.schema(),
-                futures::stream::select_all(streams),
+                select_all(streams),
             )))
         }
     }

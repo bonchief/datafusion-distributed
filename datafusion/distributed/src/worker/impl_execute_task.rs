@@ -1,10 +1,12 @@
 use crate::ExecuteTaskRequest;
 use crate::common::catch_panic_stream;
 use crate::worker::worker_service::Worker;
-use datafusion::common::{Result, exec_err};
+use datafusion::common::{Result, exec_err, internal_datafusion_err};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::TryStreamExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +21,14 @@ impl Worker {
     pub async fn execute_task(
         &self,
         request: ExecuteTaskRequest,
+    ) -> Result<(Vec<SendableRecordBatchStream>, Arc<TaskContext>)> {
+        self.execute_partition_range(request, false).await
+    }
+
+    pub(crate) async fn execute_partition_range(
+        &self,
+        request: ExecuteTaskRequest,
+        grouped: bool,
     ) -> Result<(Vec<SendableRecordBatchStream>, Arc<TaskContext>)> {
         let entry = self
             .task_data_entries
@@ -38,7 +48,7 @@ impl Worker {
         .map_err(DataFusionError::Shared)?;
         task_data.task_data_metrics.mark_execution_started_once();
 
-        let plan = task_data.plan(request.producer_head)?;
+        let (plan, carry) = task_data.plan(request.producer_head, grouped)?;
         let outcome_tracker = task_data.outcome_tracker;
         let task_ctx = task_data.task_ctx;
         let partition_count = plan.properties().partitioning.partition_count();
@@ -57,11 +67,31 @@ impl Worker {
 
             // Catch panics inside the tracker so that they are recorded as the task's failure,
             // and so that a panic fails the query with an error whichever caller polls the stream.
-            let stream = outcome_tracker.track(catch_panic_stream(
-                plan.execute(partition, Arc::clone(&task_ctx))?,
-            ));
-            let stream_schema = plan.schema();
-
+            let stream = if carry {
+                let exchange = plan
+                    .downcast_ref::<RepartitionExec>()
+                    .ok_or_else(|| internal_datafusion_err!("Missing grouped producer"))?;
+                let stream = exchange.execute_group_output(partition, Arc::clone(&task_ctx))?;
+                if grouped {
+                    stream
+                } else {
+                    // A legacy consumer sharing this producer expects the original schema.
+                    let schema = plan.schema();
+                    let columns = (0..schema.fields().len()).collect::<Vec<_>>();
+                    Box::pin(RecordBatchStreamAdapter::new(
+                        schema,
+                        stream.and_then(move |batch| {
+                            std::future::ready(
+                                batch.project(&columns).map_err(DataFusionError::from),
+                            )
+                        }),
+                    )) as SendableRecordBatchStream
+                }
+            } else {
+                plan.execute(partition, Arc::clone(&task_ctx))?
+            };
+            let stream_schema = stream.schema();
+            let stream = outcome_tracker.track(catch_panic_stream(stream));
             streams.push(Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream)) as _);
         }
         Ok((streams, task_ctx))

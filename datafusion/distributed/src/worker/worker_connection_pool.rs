@@ -2,6 +2,7 @@ use crate::common::{on_drop_stream, record_batch_slice_size};
 use crate::distributed_planner::ProducerHead;
 use crate::passthrough_headers::get_passthrough_headers;
 use crate::stage::RemoteStage;
+use crate::worker::{GROUP_HASH_HEADER, GROUP_HASH_VERSION};
 use crate::{ExecuteTaskRequest, LocalWorkerContext, TaskKey, get_distributed_channel_resolver};
 use dashmap::DashMap;
 use datafusion::arrow::array::RecordBatch;
@@ -13,6 +14,7 @@ use datafusion::physical_plan::metrics::MetricBuilder;
 use futures::future::{BoxFuture, Shared};
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
+use http::HeaderValue;
 use std::fmt::{Debug, Formatter};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -32,6 +34,7 @@ pub(crate) struct WorkerConnectionPool {
 /// Slots exist before asynchronous connection setup, so dropping a consumer can cancel
 /// its receiver both before and after the worker returns the partition streams.
 struct StreamGroup {
+    grouped: bool,
     slots: Vec<Arc<Mutex<StreamSlot>>>,
     ready: SharedBoxFuture<()>,
 }
@@ -64,6 +67,25 @@ impl WorkerConnectionPool {
         target_partition: usize,
         producer_head: ProducerHead,
         ctx: &Arc<TaskContext>,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        self.read(
+            input_stage,
+            target_partitions,
+            (target_task, target_partition),
+            producer_head,
+            ctx,
+            false,
+        )
+    }
+
+    pub(crate) fn read(
+        &self,
+        input_stage: &RemoteStage,
+        target_partitions: Range<usize>,
+        (target_task, target_partition): (usize, usize),
+        producer_head: ProducerHead,
+        ctx: &Arc<TaskContext>,
+        grouped: bool,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let Some(target_url) = input_stage.workers.get(target_task).cloned() else {
             internal_err!("input_stage.workers[{target_task}] out of range.")?
@@ -122,7 +144,10 @@ impl WorkerConnectionPool {
                         ch_resolver.get_worker_client_for_url(&target_url).await
                     }
                 }?;
-                let headers = get_passthrough_headers(ctx.session_config());
+                let mut headers = get_passthrough_headers(ctx.session_config());
+                if grouped {
+                    headers.insert(GROUP_HASH_HEADER, HeaderValue::from_static(GROUP_HASH_VERSION));
+                }
                 let streams = client.execute_task(headers, request, metrics, &ctx).await?;
                 if streams.len() != task_slots.len() {
                     return internal_err!(
@@ -151,8 +176,11 @@ impl WorkerConnectionPool {
             }
             .boxed()
             .shared();
-            StreamGroup { slots, ready }
+            StreamGroup { grouped, slots, ready }
         });
+        if group.grouped != grouped {
+            return internal_err!("Inconsistent hash request for shared partition streams");
+        }
 
         let slot = target_partition
             .checked_sub(target_partitions.start)

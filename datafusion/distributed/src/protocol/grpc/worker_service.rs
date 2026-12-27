@@ -13,7 +13,7 @@ use crate::{
     WorkerResolver, WorkerToCoordinatorMsg,
 };
 
-use crate::worker::CoordinatorChannelResult;
+use crate::worker::{CoordinatorChannelResult, GROUP_HASH_HEADER, GROUP_HASH_VERSION};
 use arrow_flight::FlightData;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
@@ -150,8 +150,11 @@ impl pb::worker_service_server::WorkerService for Worker {
         check_task_key_headers(&metadata, &request.task_key)?;
         let partition_range = request.target_partition_start..request.target_partition_end;
 
+        let grouped = metadata
+            .get(GROUP_HASH_HEADER)
+            .is_some_and(|value| value.as_bytes() == GROUP_HASH_VERSION.as_bytes());
         let (arrow_streams, task_ctx) = self
-            .execute_task(request)
+            .execute_partition_range(request, grouped)
             .await
             .map_err(datafusion_error_to_tonic_status)?;
 

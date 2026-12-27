@@ -259,7 +259,7 @@ impl Worker {
                 .lock()
                 .unwrap()
                 .take();
-            if let Some(Ok(plan)) = task_data.final_plan.get() {
+            if let Some(Ok((plan, _))) = task_data.final_plan.get() {
                 let d_ctx = DistributedTaskContext {
                     task_index: key.task_number,
                     task_count: request.task_count,
