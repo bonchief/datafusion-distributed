@@ -556,10 +556,12 @@ pub trait DistributedExt: Sized {
     /// Same as [DistributedExt::with_distributed_partial_reduce] but with an in-place mutation.
     fn set_distributed_partial_reduce(&mut self, enabled: bool) -> Result<(), DataFusionError>;
 
-    /// Sets the soft byte budget that each per-worker connection buffers in memory. Once it is
-    /// full, a partition holding its share of it spills what it receives next to the runtime's
-    /// disk manager until it drains, so a partition that is not read cannot hold back its
-    /// siblings. A partition whose spill fails fails with that error.
+    /// Has no effect. Each partition is now read over its own stream, whose buffering is bounded
+    /// by the transport's flow control (e.g. HTTP/2 stream windows).
+    #[deprecated(
+        since = "7.0.0",
+        note = "has no effect: each partition is read over its own stream"
+    )]
     fn with_distributed_worker_connection_buffer_budget_bytes(
         self,
         budget_bytes: usize,
@@ -567,6 +569,10 @@ pub trait DistributedExt: Sized {
 
     /// Same as [DistributedExt::with_distributed_worker_connection_buffer_budget_bytes] but with
     /// an in-place mutation.
+    #[deprecated(
+        since = "7.0.0",
+        note = "has no effect: each partition is read over its own stream"
+    )]
     fn set_distributed_worker_connection_buffer_budget_bytes(
         &mut self,
         budget_bytes: usize,
@@ -1145,6 +1151,7 @@ impl DistributedExt for SessionConfig {
             #[expr($?;Ok(self))]
             fn with_distributed_partial_reduce(mut self, enabled: bool) -> Result<Self, DataFusionError>;
 
+            #[allow(deprecated)]
             #[call(set_distributed_worker_connection_buffer_budget_bytes)]
             #[expr($?;Ok(self))]
             fn with_distributed_worker_connection_buffer_budget_bytes(mut self, budget_bytes: usize) -> Result<Self, DataFusionError>;
@@ -1303,7 +1310,9 @@ impl DistributedExt for SessionStateBuilder {
             #[expr($?;Ok(self))]
             fn with_distributed_partial_reduce(mut self, enabled: bool) -> Result<Self, DataFusionError>;
 
+            #[allow(deprecated)]
             fn set_distributed_worker_connection_buffer_budget_bytes(&mut self, budget_bytes: usize) -> Result<(), DataFusionError>;
+            #[allow(deprecated)]
             #[call(set_distributed_worker_connection_buffer_budget_bytes)]
             #[expr($?;Ok(self))]
             fn with_distributed_worker_connection_buffer_budget_bytes(mut self, budget_bytes: usize) -> Result<Self, DataFusionError>;
@@ -1478,7 +1487,9 @@ impl DistributedExt for SessionState {
             #[expr($?;Ok(self))]
             fn with_distributed_partial_reduce(mut self, enabled: bool) -> Result<Self, DataFusionError>;
 
+            #[allow(deprecated)]
             fn set_distributed_worker_connection_buffer_budget_bytes(&mut self, budget_bytes: usize) -> Result<(), DataFusionError>;
+            #[allow(deprecated)]
             #[call(set_distributed_worker_connection_buffer_budget_bytes)]
             #[expr($?;Ok(self))]
             fn with_distributed_worker_connection_buffer_budget_bytes(mut self, budget_bytes: usize) -> Result<Self, DataFusionError>;
@@ -1646,7 +1657,9 @@ impl DistributedExt for SessionContext {
             #[expr($?;Ok(self))]
             fn with_distributed_partial_reduce(self, enabled: bool) -> Result<Self, DataFusionError>;
 
+            #[allow(deprecated)]
             fn set_distributed_worker_connection_buffer_budget_bytes(&mut self, budget_bytes: usize) -> Result<(), DataFusionError>;
+            #[allow(deprecated)]
             #[call(set_distributed_worker_connection_buffer_budget_bytes)]
             #[expr($?;Ok(self))]
             fn with_distributed_worker_connection_buffer_budget_bytes(self, budget_bytes: usize) -> Result<Self, DataFusionError>;

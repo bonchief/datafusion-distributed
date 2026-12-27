@@ -77,16 +77,8 @@ extensions_options! {
         /// Disabled by default because its effectiveness is workload-dependent: it helps when
         /// aggregation significantly reduces cardinality, but adds overhead when it does not.
         pub partial_reduce: bool, default = false
-        /// Soft byte budget that each per-worker connection buffers in memory for the partitions
-        /// it multiplexes. To avoid head-of-line blocking between sibling partitions, the
-        /// connection never stops reading for its consumers: once the budget is full, a partition
-        /// holding its share of it (the budget divided by the connection's partitions) spills
-        /// what it receives next to the runtime's disk manager until it drains, and a partition
-        /// holding less keeps buffering in memory. So a partition that is live but not read (a
-        /// join's probe while its build side loads) cannot hold back the partitions multiplexed
-        /// with it. Memory per connection stays
-        /// below twice the budget plus one message per partition. A partition whose spill fails
-        /// (no disk manager, or its space is used up) fails with that error.
+        /// Deprecated: has no effect. Each partition is now read over its own stream, whose
+        /// buffering is bounded by the transport's flow control (e.g. HTTP/2 stream windows).
         pub worker_connection_buffer_budget_bytes: usize, default = 64 * 1024 * 1024
         /// Calculates the task count of the different stages at execution time, based on runtime
         /// information collected by sampling at the head of the stages.
