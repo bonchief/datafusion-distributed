@@ -1,5 +1,6 @@
 use super::TASK_KEY_QUERY_ID_HEADER;
 use super::errors::{datafusion_error_to_tonic_status, map_status_to_datafusion_error};
+use super::fragment;
 use super::generated::worker as pb;
 use super::spawn_select_all::spawn_select_all;
 
@@ -17,13 +18,12 @@ use crate::worker::CoordinatorChannelResult;
 use arrow_flight::FlightData;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
-use arrow_select::dictionary::garbage_collect_any_dictionary;
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::IpcWriteOptions;
 use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_proto::protobuf;
 use futures::stream::BoxStream;
@@ -167,18 +167,23 @@ impl pb::worker_service_server::WorkerService for Worker {
         let size = self.max_message_size.unwrap_or(usize::MAX);
         let mut flight_streams = Vec::with_capacity(arrow_streams.len());
         for (partition, arrow_stream) in partition_range.zip(arrow_streams) {
-            let flight_stream =
-                build_flight_data_stream(arrow_stream, compression, size)?.map(move |msg| {
-                    // For each FlightData produced by this stream, mark it with the appropriate
-                    // partition. This stream will be merged with several others from other partitions,
-                    // so marking it with the original partition allows it to be deconstructed into
-                    // the original per-partition streams in later steps.
-                    let flight_data = pb::FlightAppMetadata {
-                        partition: partition as u64,
-                        created_timestamp_unix_nanos: now_ns::<u64>(),
-                    };
-                    msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
-                });
+            let flight_stream = build_flight_data_stream(
+                arrow_stream,
+                compression,
+                size,
+                Arc::clone(task_ctx.memory_pool()),
+            )?
+            .map(move |msg| {
+                // For each FlightData produced by this stream, mark it with the appropriate
+                // partition. This stream will be merged with several others from other partitions,
+                // so marking it with the original partition allows it to be deconstructed into
+                // the original per-partition streams in later steps.
+                let flight_data = pb::FlightAppMetadata {
+                    partition: partition as u64,
+                    created_timestamp_unix_nanos: now_ns::<u64>(),
+                };
+                msg.map(|v| v.with_app_metadata(flight_data.encode_to_vec()))
+            });
 
             flight_streams.push(flight_stream);
         }
@@ -438,6 +443,7 @@ fn build_flight_data_stream(
     stream: SendableRecordBatchStream,
     compression_type: Option<CompressionType>,
     max_flight_data_size: usize,
+    pool: Arc<dyn MemoryPool>,
 ) -> datafusion::common::Result<FlightDataEncoder, Status> {
     let stream = FlightDataEncoderBuilder::new()
         .with_options(
@@ -455,55 +461,14 @@ fn build_flight_data_stream(
         // Note that we do garbage collection of unused dictionary values above, so we are not sending
         // unused dictionary values over the wire.
         .with_dictionary_handling(DictionaryHandling::Resend)
-        // Set by Worker::with_max_message_size, unlimited by default.
-        // Unlimited sizes require servers and clients to also be configured to handle them.
-        // They avoid splitting RecordBatches into multiple FlightData messages, which could add
-        // significant overhead for large RecordBatches.
-        // The only reason to split them really is if the client/server are configured with a message size limit,
-        // which mainly makes sense in a public network scenario where you want to avoid DoS attacks.
-        // This is a fragmentation target, not a hard limit: one wide value may still exceed it.
-        .with_max_flight_data_size(max_flight_data_size.max(1))
+        // Logical slices are already compacted. Another split by backing
+        // buffer capacity would serialize every view buffer for every slice.
+        .with_max_flight_data_size(usize::MAX)
         .build(
-            stream
-                // Apply garbage collection of dictionary and view arrays before sending over the network
-                .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
+            fragment::split(stream, max_flight_data_size, pool)
                 .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
         );
     Ok(stream)
-}
-
-/// Garbage collects values sub-arrays.
-///
-/// We apply this before sending RecordBatches over the network to avoid sending
-/// values that are not referenced by any dictionary keys or buffers that are not used.
-///
-/// Unused values can arise from operations such as filtering, where
-/// some keys may no longer be referenced in the filtered result.
-fn garbage_collect_arrays(
-    batch: RecordBatch,
-) -> datafusion::common::Result<RecordBatch, DataFusionError> {
-    let (schema, arrays, row_count) = batch.into_parts();
-
-    let arrays = arrays
-        .into_iter()
-        .map(|array| {
-            if let Some(array) = array.as_any_dictionary_opt() {
-                garbage_collect_any_dictionary(array)
-            } else if let Some(array) = array.as_string_view_opt() {
-                Ok(Arc::new(array.gc()) as Arc<dyn Array>)
-            } else if let Some(array) = array.as_binary_view_opt() {
-                Ok(Arc::new(array.gc()) as Arc<dyn Array>)
-            } else {
-                Ok(array)
-            }
-        })
-        .collect::<datafusion::common::Result<Vec<_>, _>>()?;
-
-    Ok(RecordBatch::try_new_with_options(
-        schema,
-        arrays,
-        &RecordBatchOptions::new().with_row_count(Some(row_count)),
-    )?)
 }
 
 /// Refuses a call whose task key headers do not name the [TaskKey] decoded from its body, so a
@@ -528,7 +493,7 @@ mod tests {
     use super::*;
     use crate::common::serialize_uuid;
     use arrow_flight::decode::FlightRecordBatchStream;
-    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::physical_expr::expressions::lit;
     use datafusion::prelude::SessionContext;
